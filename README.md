@@ -38,13 +38,12 @@ Built:
 - [x] CloudWatch dashboard, 4 alarms (5xx, p95 latency, CPU, running tasks) to SNS email, monthly budget alerts
 - [x] One real staging run: `make up` to a steady service in about 5 minutes, OIDC deploy, `make down` with only the state bucket and its KMS key left
 
-Not built yet:
+Roadmap (not built): PostgreSQL, order API with idempotency keys, Redis cache, SQS worker, load test.
 
-- PostgreSQL in the app (the Terraform `rds` module exists but is off, and the code does not connect to a database)
-- Idempotency keys on `POST /orders` (the order API itself does not exist)
-- Redis cache
-- SQS worker (the current worker pool is an in-memory channel)
-- Load test
+## What went wrong on the real run
+
+- **The first health check got a 503.** The first `curl` right after `make up` returned an ALB 503. Cause: the first Fargate Spot task was still starting; 40 seconds later the service was steady. Rule now followed: check only after the service is stable. The deploy workflow already does this: it waits for steady state, then retries `/healthz` up to 10 times ([deploy-env.yml](.github/workflows/deploy-env.yml)). The manual check in the evidence run used `aws ecs wait services-stable` ([evidence](docs/evidence/aws/README.md)).
+- **Alarms had nowhere to go.** The four alarms existed and were `OK`, but the SNS email subscription stayed `PendingConfirmation`. Cause: nobody clicked the confirmation email during the 23-minute run, so an alarm would have reached no one ([decisions log](docs/decisions-log.md)). Rule now followed: confirm the SNS subscription email right after `make up`, as step 2 of [first-time setup](deploy/README.md#first-time-setup) says.
 
 ## Run
 
@@ -77,8 +76,6 @@ docs/evidence/aws/  output and CloudWatch images from the 2026-11-28 staging run
 
 ## Design notes
 
-Trade-offs from the real AWS run, recorded in [docs/decisions-log.md](docs/decisions-log.md):
-
-- **Staging only, prod skipped to save cost.** The prod approval gate was configured, but with the owner as the only reviewer it does not stop a run the owner approves. The prod job then failed at OIDC (staging role denied), so nothing in AWS changed. Lesson: do not dispatch the whole workflow when prod is not set up. ([decisions log](docs/decisions-log.md))
-- **A failed check recorded as failed.** The demo plan asked for "one order created and read back". The app has no order API, so the check is recorded as FAILED with the 404 responses instead of adding an order route on the day. ([decisions log](docs/decisions-log.md))
-- **Same Terraform version as CI.** The local Terraform was 1.8.5, older than the 1.10 the deploy needs. Every make target ran with the pinned 1.17.0 binary that CI uses, instead of installing another version. ([decisions log](docs/decisions-log.md))
+- **Fargate Spot in staging, on-demand in prod.** Staging runs on `FARGATE_SPOT` ([envs/staging/main.tf](deploy/terraform/envs/staging/main.tf)) and prod on `FARGATE` ([envs/prod/main.tf](deploy/terraform/envs/prod/main.tf)). Spot cuts the staging task cost by about 70% ([cost table](deploy/README.md#cost-per-day)). The price: a staging deploy can wait for Spot capacity ([troubleshooting](deploy/README.md#troubleshooting)). Staging can take that; prod gets 2 on-demand tasks across 2 AZs.
+- **Build the image once, promote the same bytes.** The `build` job saves the image as an artifact. Staging and prod each push that same tarball to their own ECR repository ([deploy.yml](.github/workflows/deploy.yml), [deploy-env.yml](.github/workflows/deploy-env.yml)), so prod runs exactly what staging tested. The cost: each environment keeps its own registry and its own copy of the image.
+- **OIDC instead of access keys.** GitHub Actions gets short-lived AWS credentials through OIDC. Each deploy role trusts only the `sub` claim `repo:<owner>/<repo>:environment:<env>` ([github-oidc module](deploy/terraform/modules/github-oidc/main.tf)), so only a job in the matching GitHub Environment can assume it. There are no keys to store or rotate. In exchange, each AWS account needs a one-time bootstrap for the OIDC provider ([bootstrap](deploy/terraform/bootstrap/main.tf)), and the `production` environment needs its own `AWS_DEPLOY_ROLE_ARN`, or prod jobs are denied.
